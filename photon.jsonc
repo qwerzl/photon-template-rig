@@ -1,0 +1,53 @@
+{
+  "$schema": "https://photon.codes/schema/template/v1.json",
+  "specVersion": 1,
+  "compatibilityDate": "2026-10-13",
+
+  "name": "rig-agent",
+  "version": "0.1.0",
+  "title": "Rig Agent",
+  "description": "An assistant you text over iMessage, written in Rust on the Rig agent framework, with tools and saved conversations.",
+  "categories": ["assistant", "rust"],
+  "author": { "name": "Tom Tang", "url": "https://github.com/qwerzl" },
+  "license": "MIT",
+  "links": { "docs": "./README.md" },
+
+  "channels": [{ "type": "imessage", "lines": ["shared", "dedicated"], "defaultLine": "shared" }],
+
+  "delivery": { "type": "webhook", "path": "/photon", "signature": "standard-webhooks" },
+
+  "bindings": {
+    "PHOTON_PROJECT_ID": "photon.project.id",
+    "PHOTON_API_KEY": "photon.project.secret",
+    "PHOTON_API_URL": "photon.api.url",
+    "PHOTON_WEBHOOK_SECRET": "photon.webhook.secret",
+    "PHOTON_ALLOWED_USERS": "photon.owner.phones",
+  },
+
+  "vars": {
+    "OPENROUTER_API_KEY": {
+      "type": "secret",
+      "title": "OpenRouter API key",
+      "description": "Pays for the model the agent runs on. OpenRouter bills you for what the agent uses.",
+      "link": "https://openrouter.ai/settings/keys",
+      "placeholder": "sk-or-v1-…",
+      "pattern": "^sk-or-",
+    },
+    "OPENROUTER_MODEL": {
+      "title": "Model",
+      "description": "An OpenRouter model that supports tool calling.",
+      "default": "openrouter/auto",
+      "link": "https://openrouter.ai/models",
+      "advanced": true,
+    },
+  },
+
+  "hosts": {
+    "railway": {
+      "build": { "type": "dockerfile" },
+      // Each conversation's history is a file here.
+      "volumes": [{ "mountPath": "/data" }],
+    },
+  },
+  "selfRun": { "guide": "./README.md#run-it-yourself", "envFile": ".env" },
+}
