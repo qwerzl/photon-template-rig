@@ -4,13 +4,16 @@ use axum::{
     Router,
     body::Bytes,
     extract::State,
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode},
     routing::post,
+};
+use photon_ai_api::{
+    Client, Credential, PhotonClientBuilder, SecretString, SendMessageParams, WebhookSecret,
+    types::SendMessageRequest, verify_webhook,
 };
 use rig::{Agent, AgentBuilder, providers::openrouter, rig_tool, tool::ToolExecutionError};
 use rig_memory::DirStore;
 use serde_json::{Value, json};
-use standardwebhooks::Webhook;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 const PREAMBLE: &str = "You are a helpful assistant people text from a messaging app. \
@@ -24,15 +27,14 @@ fn current_time() -> Result<String, ToolExecutionError> {
 }
 
 struct App {
-    webhook: Webhook,
+    secret: WebhookSecret,
     queue: UnboundedSender<(String, Value)>,
 }
 
 struct Worker {
     agent: Agent,
-    http: reqwest::Client,
-    messages_url: String,
-    api_key: String,
+    photon: Client,
+    project_id: String,
     allowed: HashSet<String>,
 }
 
@@ -57,7 +59,7 @@ fn normalize(handle: &str) -> String {
 }
 
 async fn receive(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> StatusCode {
-    if app.webhook.verify(&body, &headers).is_err() {
+    if verify_webhook(&body, &headers, &app.secret).is_err() {
         return StatusCode::BAD_REQUEST;
     }
     let Ok(event) = serde_json::from_slice::<Value>(&body) else {
@@ -106,30 +108,36 @@ impl Worker {
             .conversation(&space)
             .await
             .map_err(|e| e.to_string())?;
-        let response = self
-            .http
-            .post(&self.messages_url)
-            .bearer_auth(&self.api_key)
-            .header("Photon-Version", "2026-07-01")
-            .header("idempotency-key", format!("reply:{id}"))
-            .json(&json!({
-                "spaceId": space,
-                "senderId": sender,
-                "parentMessageId": id,
-                "content": { "type": "text", "format": "plain", "text": answer.output() },
-            }))
-            .send()
+        let body: SendMessageRequest = serde_json::from_value(json!({
+            "spaceId": space,
+            "senderId": sender,
+            "parentMessageId": id,
+            "content": { "type": "text", "format": "plain", "text": answer.output() },
+        }))
+        .map_err(|e| e.to_string())?;
+        let params = SendMessageParams {
+            idempotency_key: Some(format!("reply:{id}")),
+        };
+        self.photon
+            .send_message(self.project_id.clone(), Some(params), &body)
             .await
-            .map_err(|e| e.to_string())?;
-        if !response.status().is_success() {
-            return Err(format!(
-                "Photon answered {}: {}",
-                response.status(),
-                response.text().await.unwrap_or_default()
-            ));
-        }
+            .map_err(|e| format!("{e:?}"))?;
         Ok(())
     }
+}
+
+fn photon(api_url: &str, api_key: String) -> Client {
+    let mut headers = HeaderMap::new();
+    headers.insert("Photon-Version", HeaderValue::from_static("2026-07-01"));
+    PhotonClientBuilder::new()
+        .base_url(api_url)
+        .static_headers(headers)
+        .credential(
+            "projectApiKey",
+            Credential::Bearer(SecretString::from(api_key)),
+        )
+        .build()
+        .expect("PHOTON_API_URL must be a URL")
 }
 
 fn app(webhook_secret: &str, worker: Worker) -> Router {
@@ -147,11 +155,11 @@ fn app(webhook_secret: &str, worker: Worker) -> Router {
             }
         }
     });
-    let webhook =
-        Webhook::new(webhook_secret).expect("PHOTON_WEBHOOK_SECRET must be a whsec_ secret");
+    let secret =
+        WebhookSecret::new(webhook_secret).expect("PHOTON_WEBHOOK_SECRET must be a whsec_ secret");
     Router::new()
         .route("/photon", post(receive))
-        .with_state(Arc::new(App { webhook, queue }))
+        .with_state(Arc::new(App { secret, queue }))
 }
 
 #[tokio::main]
@@ -173,13 +181,8 @@ async fn main() {
         .unwrap_or("https://api.photon.codes".into());
     let worker = Worker {
         agent,
-        http: reqwest::Client::new(),
-        messages_url: format!(
-            "{}/v1/projects/{}/messages",
-            api_url.trim_end_matches('/'),
-            var("PHOTON_PROJECT_ID")
-        ),
-        api_key: var("PHOTON_API_KEY"),
+        photon: photon(&api_url, var("PHOTON_API_KEY")),
+        project_id: var("PHOTON_PROJECT_ID"),
         allowed: env::var("PHOTON_ALLOWED_USERS")
             .unwrap_or_default()
             .split(',')
@@ -201,6 +204,7 @@ async fn main() {
 mod tests {
     use super::*;
     use rig::test_utils::MockCompletionModel;
+    use standardwebhooks::Webhook;
     use tower::ServiceExt;
 
     const SECRET: &str = "whsec_dGVzdC1zZWNyZXQtdGVzdC1zZWNyZXQ=";
@@ -229,7 +233,7 @@ mod tests {
     async fn verifies_acknowledges_and_replies_once() {
         // A stand-in for Photon's API that hands back what the worker posts.
         let (sent, mut posts) = unbounded_channel::<(HeaderMap, Value)>();
-        let photon = Router::new().route(
+        let fake_photon = Router::new().route(
             "/v1/projects/pho_prj_1/messages",
             post(
                 move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| async move {
@@ -240,16 +244,15 @@ mod tests {
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async { axum::serve(listener, photon).await.unwrap() });
+        tokio::spawn(async { axum::serve(listener, fake_photon).await.unwrap() });
 
         let dir = env::temp_dir().join(format!("rig-photon-test-{}", std::process::id()));
         let worker = Worker {
             agent: AgentBuilder::new(MockCompletionModel::text("Hi Alice!"))
                 .memory(DirStore::open(&dir).unwrap())
                 .build(),
-            http: reqwest::Client::new(),
-            messages_url: format!("{url}/v1/projects/pho_prj_1/messages"),
-            api_key: "key".into(),
+            photon: photon(&url, "key".into()),
+            project_id: "pho_prj_1".into(),
             allowed: HashSet::from([normalize("+1 (555) 123-4567")]),
         };
         let app = app(SECRET, worker);
