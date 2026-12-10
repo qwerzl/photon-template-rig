@@ -2,7 +2,7 @@
 
 An assistant you text over iMessage, written in Rust on [Rig](https://github.com/0xPlaygrounds/rig) and connected through [Photon](https://photon.codes). It is one file, [src/main.rs](src/main.rs): an [axum](https://github.com/tokio-rs/axum) server takes Photon's webhooks, a Rig agent answers, and the reply goes back through Photon's Rust SDK, [`photonhq-api`](https://crates.io/crates/photonhq-api), which also verifies the webhook signatures.
 
-- **Tools.** `current_time` shows how a Rig tool is written; add your own next to it with `#[rig_tool]` and `.tool(...)`.
+- **Tools.** `add` shows how a Rig tool is written; add your own next to it with `#[rig_tool]` and `.tool(...)`.
 - **Saved conversations.** Each Photon Space is one Rig conversation, kept as a file under `DATA_DIR`, so the agent remembers earlier messages across restarts.
 - **Any model.** Calls go through [OpenRouter](https://openrouter.ai). Swap `openrouter` for another of Rig's providers in `main` to call one directly.
 
