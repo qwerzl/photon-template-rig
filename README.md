@@ -42,7 +42,7 @@ You need Rust 1.97.1 or newer and a public HTTPS URL for the agent, because Phot
 
 - Every delivery's [Standard Webhooks](https://www.standardwebhooks.com/) signature is checked against the raw body; one that fails gets `400`.
 - A verified delivery is answered with `204` at once and the reply is written by a background worker, so a slow model never makes Photon retry.
-- Only text messages from people are answered, and only from `PHOTON_ALLOWED_USERS` when it is set. Messages from other agents, and the agent's own, are ignored.
+- The message is parsed with the SDK's `Message` type. Only iMessage text messages from people are answered, and only from `PHOTON_ALLOWED_USERS` when it is set. Messages from other agents, and the agent's own, are ignored.
 - Replies carry the idempotency key `reply:<message id>`, so Photon sends each one once.
 
 The worker is one in-memory queue: replies are written one at a time, and a message accepted just before a crash is not answered. Move it to a durable queue if that matters to you.

@@ -9,7 +9,11 @@ use axum::{
 };
 use photon_ai_api::{
     Client, Credential, PhotonClientBuilder, SecretString, SendMessageParams, WebhookSecret,
-    types::SendMessageRequest, verify_webhook,
+    types::{
+        ImessageMessage, ImessageMessageContent, Message, SendMessageRequest, SpaceSnapshot,
+        UserSnapshot,
+    },
+    verify_webhook,
 };
 use rig::{Agent, AgentBuilder, providers::openrouter, rig_tool, tool::ToolExecutionError};
 use rig_memory::DirStore;
@@ -74,26 +78,32 @@ async fn receive(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -
 
 impl Worker {
     async fn reply(&self, event: &Value) -> Result<(), String> {
-        let m = &event["data"]["object"];
-        // Answer people only: never another agent or our own outbound messages.
-        if m["sentBy"]["kind"] != "human" || m["content"]["type"] != "text" {
+        // Answer received iMessage texts only; reactions, attachments and other platforms are ignored.
+        let Ok(Message::ImessageMessage(message)) =
+            serde_json::from_value(event["data"]["object"].clone())
+        else {
             return Ok(());
-        }
-        let handle = normalize(m["sentBy"]["handle"].as_str().unwrap_or_default());
-        if !self.allowed.is_empty() && !self.allowed.contains(&handle) {
-            return Ok(());
-        }
-        let field = |v: &Value| {
-            v.as_str()
-                .map(str::to_owned)
-                .ok_or("malformed message.received event")
         };
-        let (id, space, sender, text) = (
-            field(&m["id"])?,
-            field(&m["space"]["id"])?,
-            field(&m["receivedBy"]["id"])?,
-            field(&m["content"]["text"])?,
-        );
+        let ImessageMessage::ReceivedImessageMessage(m) = *message else {
+            return Ok(());
+        };
+        let (
+            UserSnapshot::ImessageUserSnapshot(from),
+            Some(UserSnapshot::ImessageUserSnapshot(agent)),
+            SpaceSnapshot::ImessageSpaceSnapshot(space),
+            ImessageMessageContent::ImessageTextContent(content),
+        ) = (m.sent_by, m.received_by, m.space, m.content)
+        else {
+            return Ok(());
+        };
+        // Answer people only: never another agent or our own outbound messages.
+        if from.kind != "human" {
+            return Ok(());
+        }
+        if !self.allowed.is_empty() && !self.allowed.contains(&normalize(&from.handle)) {
+            return Ok(());
+        }
+        let (id, space, sender, text) = (m.id, space.id, agent.id, content.text);
 
         // One saved conversation per Photon Space.
         let answer = self
@@ -258,12 +268,29 @@ mod tests {
                 .unwrap()
                 .status()
         };
+        // A received iMessage text in the shape of the SDK's `Message`.
         let message = |id: &str, handle: &str| {
-            json!({ "type": "message.received", "data": { "object": {
-                "id": id, "space": { "id": "pho_spc_1" }, "receivedBy": { "id": "pho_usr_agent" },
-                "sentBy": { "kind": "human", "handle": handle }, "content": { "type": "text", "text": "I am Alice" },
-            } } })
-            .to_string()
+            let user = |id: &str, kind: &str, handle: &str| {
+                json!({
+                    "id": id, "kind": kind, "handle": handle, "platform": "imessage",
+                    "projectId": "pho_prj_1", "details": {}, "metadata": {},
+                })
+            };
+            let now = "2026-12-10T00:00:00Z";
+            let object = json!({
+                "id": id, "platform": "imessage", "status": "received", "projectId": "pho_prj_1",
+                "space": {
+                    "id": "pho_spc_1", "kind": "direct", "platform": "imessage", "projectId": "pho_prj_1",
+                    "details": {}, "metadata": {}, "participantIds": ["pho_usr_agent", "pho_usr_alice"],
+                },
+                "sentBy": user("pho_usr_alice", "human", handle),
+                "receivedBy": user("pho_usr_agent", "agent", "+15559999999"),
+                "content": { "type": "text", "format": "plain", "text": "I am Alice" },
+                "metadata": {}, "timestamps": { "receivedAt": now }, "createdAt": now, "updatedAt": now,
+            });
+            // Fail here, not silently in the worker, if the fixture drifts from the SDK's types.
+            serde_json::from_value::<Message>(object.clone()).unwrap();
+            json!({ "type": "message.received", "data": { "object": object } }).to_string()
         };
 
         assert_eq!(
